@@ -25,12 +25,10 @@ static constexpr int WIFI_STATUS_LED_PIN = -1;
 static constexpr bool WIFI_STATUS_LED_AVAILABLE = false;
 #endif
 
-// General RS-232 bridge retained from the AP5 installation. It is no longer
-// used for display source selection, but remains available for future shop
-// hardware on the existing MAX3232 interface.
+// Extron SIS via existing UART2/MAX3232; raw bridge for diagnostics.
 static constexpr int SERIAL_RX = 16;
 static constexpr int SERIAL_TX = 17;
-static constexpr uint32_t SERIAL_BAUD = 38400;
+static constexpr uint32_t SERIAL_BAUD = 9600;
 
 static constexpr uint16_t IR_RX_PIN = 26; // optional optical receiver diagnostic
 
@@ -469,8 +467,69 @@ void writeShopTelemetry(JsonObject state)
     state["audio_stage"] = audioBootstrapStageName();
 }
 
+// A bounded SIS transaction owns UART2; raw TCP clients must disconnect first.
+void handleExtron(int requested)
+{
+    if (tcpClient && tcpClient.connected()) {
+        jsonError(409, "Disconnect raw TCP bridge before Extron HTTP");
+        return;
+    }
+    while (SerialBridge.available()) SerialBridge.read();
+    if (requested >= 1) SerialBridge.print(requested);
+    SerialBridge.print('!');
+    String line;
+    bool overflow = false;
+    const uint32_t start = millis();
+    while (millis() - start < 750) {
+        while (SerialBridge.available() && millis() - start < 750) {
+            char c = static_cast<char>(SerialBridge.read());
+            Serial.write(c);
+            if (c == '\r' || c == '\n') {
+                if (!overflow) {
+                    line.trim();
+                    int actual = -1;
+                    bool ack = false;
+                    for (int i = 0; i <= 2; ++i) {
+                        if (line == String(i)) actual = i;
+                        if (line.equalsIgnoreCase("In" + String(i) + " All")) {
+                            actual = i;
+                            ack = true;
+                        }
+                    }
+                    if (actual >= 0 && (requested < 0 || (ack && actual == requested))) {
+                        String json = "{\"ok\":true,\"confirmed\":true,\"input\":";
+                        json += actual;
+                        json += "}";
+                        httpServer.send(200, "application/json", json);
+                        return;
+                    }
+                    if (line.length() == 3 && line[0] == 'E' &&
+                        isDigit(line[1]) && isDigit(line[2])) {
+                        jsonError(502, "Extron rejected SIS command");
+                        return;
+                    }
+                }
+                line = "";
+                overflow = false;
+            } else if (line.length() < 96 && !overflow) {
+                line += c;
+            } else {
+                overflow = true;
+            }
+        }
+        processKlipschWired();
+        processAudioBootstrap();
+        delay(1);
+    }
+    jsonError(504, "No matching Extron response; input unconfirmed");
+}
+
 void configureHttpRoutes()
 {
+    httpServer.on("/extron/input/1", HTTP_POST, []() { handleExtron(1); });
+    httpServer.on("/extron/input/2", HTTP_POST, []() { handleExtron(2); });
+    httpServer.on("/extron/status", HTTP_GET, []() { handleExtron(-1); });
+
     httpServer.on("/health", HTTP_GET, []()
     {
         String json = "{";
