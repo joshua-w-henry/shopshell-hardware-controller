@@ -6,7 +6,7 @@ SEC = (ROOT / "src" / "secrets.h.example").read_text()
 
 assert 'VIEWSONIC_IP(192, 168, 86, 81)' in CFG
 assert 'VIEWSONIC_TCP_PORT = 5000' in CFG
-assert 'ShopShell_ViewSonic_Klipsch_v3.2' in CFG
+assert 'ShopShell_ViewSonic_Klipsch_v3.3' in CFG
 assert '#define WIFI_SSID "Shangri La"' in SEC
 for retired in ('"/hdmi/', 'HDMI_DELL_PIN', 'HDMI_PS4_PIN',
  'HDMI_APPLE_PIN', 'HDMI_CYCLE_PIN', 'OUTPUT_OPEN_DRAIN',
@@ -19,4 +19,8 @@ for retained in ('"/viewsonic/input/dp"', '"/viewsonic/input/hdmi1"',
  'beginKlipschWired()', 'beginAudioBootstrap();', 'ArduinoOTA.begin()',
  'processTcpBridge()', 'processAudioBootstrap()', 'processUsbPassthrough()'):
     assert retained in MAIN, retained
-print("PASS: external HDMI switch retired, ViewSonic/Klipsch/OTA preserved")
+for route in ('"/extron/input/1"', '"/extron/input/2"', '"/extron/status"'):
+    assert route in MAIN, route
+assert 'SERIAL_BAUD = 9600' in MAIN
+assert 'No matching Extron response' in MAIN
+print("PASS: legacy GPIO switch retired, Extron SIS added, ViewSonic/Klipsch/OTA preserved")
