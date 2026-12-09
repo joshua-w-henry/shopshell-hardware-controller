@@ -34,7 +34,7 @@ ViewSonic POST: `/viewsonic/power/on`, `/viewsonic/standby`, `/viewsonic/mute/on
 
 Klipsch: `/klipsch/remote` browser interface, `GET/POST /klipsch/<command>` for speaker controls; `POST /system/audio/bootstrap` to rerun audio setup.
 
-**Extron:** UART2 RX16/TX17 via MAX3232, 9600 8N1, no flow control. `GET /extron/status`, `POST /extron/input/1`, `POST /extron/input/2`. HTTP 200 requires matching SIS response; 504 means unconfirmed, 409 means raw TCP client connected. No automatic source switching at boot. Disconnect raw TCP diagnostics before HTTP testing.
+**Extron:** UART2 RX16/TX17 via MAX3232, 9600 8N1, no flow control. `GET /extron/status`, `POST /extron/input/1`, `POST /extron/input/2`. HTTP 200 requires matching SIS response; 504 means unconfirmed, 409 means raw TCP client connected. No automatic source switching at boot. Commissioned on ShopDell: DB9 pin 2 to Extron Rx, pin 3 to Extron Tx, pin 5 to G. This specific MAX3232 adapter uses the reverse of standard DTE signal directions. The input 1 status query and input 2 selection were confirmed on hardware. Use manual switching mode (AUTO SWITCH LED off). Disconnect raw TCP diagnostics before HTTP testing.
 
 **Removed:** all legacy `/hdmi/*` routes. WayneShell/ShopShell's Jackie PS4/Apple TV buttons currently depend on those routes and will require removal or remapping separately.
 
