@@ -14,13 +14,7 @@ static constexpr uint16_t HTTP_PORT = 80;
 static constexpr int PANEL_RX = 16;
 static constexpr int PANEL_TX = 17;
 static constexpr uint16_t IR_RX_PIN = 26; // IR receiver OUT: 3.3 V logic
-static constexpr uint32_t PANEL_BAUD = 38400;
-
-// Startup sequence after S31 restores AC / Dell powers the ESP32.
-// This runs locally and does NOT wait for Wi-Fi.
-static constexpr uint32_t STARTUP_POWER_DELAY_MS = 5000;
-static constexpr uint32_t STARTUP_INPUT_DELAY_MS = 7000;
-static constexpr uint32_t STARTUP_INPUT_REASSERT_DELAY_MS = 10000;
+static constexpr uint32_t PANEL_BAUD = 9600;
 
 HardwareSerial PanelSerial(2);
 WiFiServer tcpServer(TCP_PORT);
@@ -75,30 +69,6 @@ void processIrReceiver()
 
 
 bool networkServicesStarted = false;
-
-// AP5 commands from ap5.commands.
-static const uint8_t CMD_POWER_ON[]  = {0xF6, 0x01, 0x01, 0x01, 0xF9, 0x6F};
-static const uint8_t CMD_POWER_OFF[] = {0xF6, 0x01, 0x01, 0x00, 0xF8, 0x6F};
-static const uint8_t CMD_HDMI1[] = {0xF6, 0x30, 0x01, 0x09, 0x30, 0x6F};
-static const uint8_t CMD_HDMI2[] = {0xF6, 0x30, 0x01, 0x0A, 0x31, 0x6F};
-static const uint8_t CMD_HDMI3[] = {0xF6, 0x30, 0x01, 0x13, 0x3A, 0x6F};
-static const uint8_t CMD_HDMI4[] = {0xF6, 0x30, 0x01, 0x14, 0x3B, 0x6F};
-static const uint8_t CMD_OPS[]   = {0xF6, 0x30, 0x01, 0x12, 0x39, 0x6F};
-
-template <size_t N>
-void sendPanelCommand(const uint8_t (&command)[N])
-{
-    PanelSerial.write(command, N);
-    PanelSerial.flush();
-}
-
-void sendJsonOk(const char *action)
-{
-    String json = "{\"ok\":true,\"action\":\"";
-    json += action;
-    json += "\"}";
-    httpServer.send(200, "application/json", json);
-}
 
 // Dynamic Klipsch HTTP API. Single canonical command table in KlipschWired.cpp.
 // GET for manual browser tests; POST for ShopShell and Home Assistant.
@@ -251,59 +221,55 @@ void handleKlipschRequest()
     httpServer.send(200, "application/json", json);
 }
 
-enum class StartupStage
+// HTTP transactions own the UART while running. Raw TCP clients are excluded.
+void handleExtron(int requested)
 {
-    WaitForPanelPower,
-    WaitForFirstInputSelect,
-    WaitForInputReassert,
-    Complete
-};
-
-StartupStage startupStage = StartupStage::WaitForPanelPower;
-uint32_t startupDeadlineMs = 0;
-
-bool deadlineReached(uint32_t deadline)
-{
-    return static_cast<int32_t>(millis() - deadline) >= 0;
-}
-
-void beginStartupSequence()
-{
-    startupStage = StartupStage::WaitForPanelPower;
-    startupDeadlineMs = millis() + STARTUP_POWER_DELAY_MS;
-}
-
-void processStartupSequence()
-{
-    if (startupStage == StartupStage::Complete || !deadlineReached(startupDeadlineMs))
+    if (tcpClient && tcpClient.connected()) {
+        jsonError(409, "Disconnect raw TCP bridge before using Extron HTTP");
         return;
-
-    switch (startupStage)
-    {
-        case StartupStage::WaitForPanelPower:
-            Serial.println("Startup: AP5 Power On");
-            sendPanelCommand(CMD_POWER_ON);
-            startupStage = StartupStage::WaitForFirstInputSelect;
-            startupDeadlineMs = millis() + STARTUP_INPUT_DELAY_MS;
-            break;
-
-        case StartupStage::WaitForFirstInputSelect:
-            Serial.println("Startup: AP5 -> HDMI2");
-            sendPanelCommand(CMD_HDMI2);
-            startupStage = StartupStage::WaitForInputReassert;
-            startupDeadlineMs = millis() + STARTUP_INPUT_REASSERT_DELAY_MS;
-            break;
-
-        case StartupStage::WaitForInputReassert:
-            Serial.println("Startup: AP5 -> HDMI2 (reassert)");
-            sendPanelCommand(CMD_HDMI2);
-            startupStage = StartupStage::Complete;
-            Serial.println("Startup sequence complete");
-            break;
-
-        case StartupStage::Complete:
-            break;
     }
+    while (PanelSerial.available()) PanelSerial.read();
+    if (requested) {
+        PanelSerial.print(requested);
+        PanelSerial.print('!');
+    } else {
+        PanelSerial.print('!');
+    }
+    String line;
+    const uint32_t start = millis();
+    while (millis() - start < 750) {
+        while (PanelSerial.available()) {
+            char c = static_cast<char>(PanelSerial.read());
+            Serial.write(c);
+            if (c == '\r' || c == '\n') {
+                line.trim();
+                int actual = 0;
+                if (line == "1" || line == "In1 All") actual = 1;
+                if (line == "2" || line == "In2 All") actual = 2;
+                if (actual && (!requested || requested == actual)) {
+                    // A select requires the explicit SIS switch acknowledgement.
+                    if (!requested || line.startsWith("In")) {
+                        String json = "{\"ok\":true,\"confirmed\":true,\"input\":";
+                        json += actual;
+                        json += "}";
+                        httpServer.send(200, "application/json", json);
+                        return;
+                    }
+                }
+                if (line == "E01" || line == "E06" || line == "E10" || line == "E13") {
+                    jsonError(502, "Extron rejected SIS command");
+                    return;
+                }
+                line = "";
+            } else if (line.length() < 96) {
+                line += c;
+            }
+        }
+        processKlipschWired();
+        processIrReceiver();
+        delay(1);
+    }
+    jsonError(504, "No matching Extron response; input unconfirmed");
 }
 
 void configureHttpRoutes()
@@ -313,57 +279,20 @@ void configureHttpRoutes()
         String json = "{";
         json += "\"ok\":true,";
         json += "\"device\":\"promethean-shop\",";
-        json += "\"panel\":\"AP5\",";
-        json += "\"panel_baud\":" + String(PANEL_BAUD) + ",";
+        json += "\"role\":\"shopshell-hardware-controller\",";
+        json += "\"extron\":\"SW2 HD 4K PLUS\",";
+        json += "\"extron_baud\":" + String(PANEL_BAUD) + ",";
         json += "\"ip\":\"" + WiFi.localIP().toString() + "\",";
         json += "\"rssi\":" + String(WiFi.RSSI()) + ",";
         json += "\"uptime_ms\":" + String(millis()) + ",";
-        json += "\"firmware\":\"AP5_Klipsch_Wired_NEC_v2.0\"";
+        json += "\"firmware\":\"Extron_Klipsch_Wired_NEC_v3.0\"";
         json += "}";
         httpServer.send(200, "application/json", json);
     });
 
-    httpServer.on("/panel/power/on", HTTP_POST, []()
-    {
-        sendPanelCommand(CMD_POWER_ON);
-        sendJsonOk("panel/power/on");
-    });
-
-    httpServer.on("/panel/power/off", HTTP_POST, []()
-    {
-        sendPanelCommand(CMD_POWER_OFF);
-        sendJsonOk("panel/power/off");
-    });
-
-    httpServer.on("/panel/input/hdmi1", HTTP_POST, []()
-    {
-        sendPanelCommand(CMD_HDMI1);
-        sendJsonOk("panel/input/hdmi1");
-    });
-
-    httpServer.on("/panel/input/hdmi2", HTTP_POST, []()
-    {
-        sendPanelCommand(CMD_HDMI2);
-        sendJsonOk("panel/input/hdmi2");
-    });
-
-    httpServer.on("/panel/input/hdmi3", HTTP_POST, []()
-    {
-        sendPanelCommand(CMD_HDMI3);
-        sendJsonOk("panel/input/hdmi3");
-    });
-
-    httpServer.on("/panel/input/hdmi4", HTTP_POST, []()
-    {
-        sendPanelCommand(CMD_HDMI4);
-        sendJsonOk("panel/input/hdmi4");
-    });
-
-    httpServer.on("/panel/input/ops", HTTP_POST, []()
-    {
-        sendPanelCommand(CMD_OPS);
-        sendJsonOk("panel/input/ops");
-    });
+    httpServer.on("/extron/input/1", HTTP_POST, []() { handleExtron(1); });
+    httpServer.on("/extron/input/2", HTTP_POST, []() { handleExtron(2); });
+    httpServer.on("/extron/status", HTTP_GET, []() { handleExtron(0); });
 
     // Optional optical IR receiver GPIO26 diagnostic only; wired GPIO25 TX is not optical.
     httpServer.on("/ir/last", HTTP_GET, []()
@@ -469,10 +398,8 @@ void setup()
     Serial.println("Optional OPTICAL diagnostic receiver on GPIO26 (independent of wired TX)");
 
     Serial.println();
-    Serial.println("Shop Promethean AP5 TCP bridge + Klipsch R-15PM WIRED NEC v2.0");
+    Serial.println("Shop Extron SIS TCP bridge + Klipsch R-15PM WIRED NEC v3.0");
 
-    // Arm before Wi-Fi so startup never depends on network availability.
-    beginStartupSequence();
 
     configureHttpRoutes();
     beginWiFi();
@@ -480,8 +407,6 @@ void setup()
 
 void loop()
 {
-    // Local panel startup has priority and works even with Wi-Fi down.
-    processStartupSequence();
 
     processNetworkState();
 
