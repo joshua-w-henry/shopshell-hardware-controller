@@ -2,6 +2,7 @@
 #include <WiFi.h>
 #include <ArduinoOTA.h>
 #include <WebServer.h>
+#include <ArduinoJson.h>
 #include <stdlib.h>
 #include <IRrecv.h>
 #include <IRutils.h>
@@ -49,6 +50,7 @@ WiFiClient tcpClient;
 WebServer httpServer(HTTP_PORT);
 ViewSonicLanControl viewSonic(VIEWSONIC_IP, VIEWSONIC_TCP_PORT);
 WayneEsp32Telemetry telemetry;
+uint32_t telemetryLoopLastMs = 0, telemetryLoopMaxMs = 0;
 
 const WayneEsp32Telemetry::Sensor SHOP_TELEMETRY[] = {
     {"viewsonic_last_result", "ViewSonic Last Command Result", nullptr, nullptr, nullptr},
@@ -131,22 +133,50 @@ void setWiFiStatusLed(bool connected)
     digitalWrite(WIFI_STATUS_LED_PIN, connected ? HIGH : LOW);
 }
 
-void sendJsonOk(const char *action)
+void sendJson(int status, const JsonDocument &doc)
 {
-    String json = "{\"ok\":true,\"action\":\"";
-    json += action;
-    json += "\"}";
-    httpServer.send(200, "application/json", json);
+    String json;
+    serializeJson(doc, json);
+    httpServer.send(status, "application/json", json);
 }
 
-// Dynamic Klipsch HTTP API. Single canonical command table in KlipschWired.cpp.
-// GET for manual browser tests; POST for ShopShell and Home Assistant.
+void sendJsonOk(const char *action)
+{
+    StaticJsonDocument<256> doc;
+    doc["ok"] = true;
+    doc["action"] = action;
+    sendJson(200, doc);
+}
+
 void jsonError(int status, const char *error)
 {
-    String json = "{\"ok\":false,\"error\":\"";
-    json += error;
-    json += "\"}";
-    httpServer.send(status, "application/json", json);
+    StaticJsonDocument<512> doc;
+    doc["ok"] = false;
+    doc["error"] = error;
+    sendJson(status, doc);
+}
+
+void addViewSonicDiagnostics(JsonObject doc)
+{
+    doc["last_ok"] = viewSonic.lastOk();
+    doc["last_command"] = viewSonic.lastCommand();
+    doc["last_reply"] = viewSonic.lastReply();
+    doc["last_attempt_ms"] = viewSonic.lastAttemptMs();
+    doc["last_result"] = viewSonic.lastResult();
+    doc["connect_ms"] = viewSonic.lastConnectMs();
+    doc["write_ms"] = viewSonic.lastWriteMs();
+    doc["reply_ms"] = viewSonic.lastReadMs();
+    doc["total_ms"] = viewSonic.lastTotalMs();
+}
+
+void sendViewSonicResult(bool ok, const char *action)
+{
+    StaticJsonDocument<768> doc;
+    doc["ok"] = ok;
+    doc["action"] = action;
+    if (!ok) doc["error"] = "ViewSonic transaction failed";
+    addViewSonicDiagnostics(doc.as<JsonObject>());
+    sendJson(ok ? 200 : 502, doc);
 }
 
 String hexCommand(uint8_t command)
@@ -177,21 +207,24 @@ bool parseUInt(const String &text, uint32_t maxAllowed, uint32_t &out)
 
 void handleKlipschCommands()
 {
-    String json = "{\"model\":\"R-15PM\",\"transport\":\"wired_demodulated_nec\",";
-    json += "\"encoding\":\"NEC address 0x02, active-low pulse envelope\",";
-    json += "\"commands\":[";
+    DynamicJsonDocument doc(8192);
+    doc["model"] = "R-15PM";
+    doc["transport"] = "wired_demodulated_nec";
+    doc["encoding"] = "NEC address 0x02, active-low pulse envelope";
+    JsonArray commands = doc.createNestedArray("commands");
     for (size_t i = 0; i < klipschCommandCount(); i++) {
         const KlipschCommand *c = klipschCommandAt(i);
-        if (i) json += ",";
-        json += "{\"path\":\"/klipsch/" + String(c->path) + "\",";
-        json += "\"label\":\"" + String(c->label) + "\",";
-        json += "\"command\":\"" + hexCommand(c->command) + "\",";
-        json += "\"raw\":\"" + hexRaw(c->command) + "\",";
-        json += "\"repeatable\":" + String(c->repeatable ? "true" : "false") + ",";
-        json += "\"source\":\"" + String(c->source) + "\"}";
+        JsonObject entry = commands.createNestedObject();
+        entry["path"] = String("/klipsch/") + c->path;
+        entry["label"] = c->label;
+        entry["command"] = hexCommand(c->command);
+        entry["raw"] = hexRaw(c->command);
+        entry["repeatable"] = c->repeatable;
+        entry["source"] = c->source;
     }
-    json += "],\"missing\":[\"media/next: original remote supports it, exact code unverified\"]}";
-    httpServer.send(200, "application/json", json);
+    doc.createNestedArray("missing").add("media/next: original remote supports it, exact code unverified");
+    if (doc.overflowed()) { jsonError(500, "Command catalog too large"); return; }
+    sendJson(200, doc);
 }
 
 void handleKlipschRemote()
@@ -214,15 +247,22 @@ void handleKlipschRemote()
 
 void handleKlipschStatus()
 {
-    String json = "{\"ok\":true,\"tx_gpio\":25,\"rx_gpio\":26,\"address\":\"0x02\",";
-    json += "\"transport\":\"wired_demodulated_nec\",\"active_low_at_speaker\":true,";
-    json += "\"carrier_enabled\":false,\"output_ready\":" + String(klipschTxReady() ? "true" : "false") + ",";
-    json += "\"encoding\":\"bit_reversed_logical_nec\",\"queue_depth\":" + String(klipschQueueDepth());
-    json += ",\"commands_sent\":" + String(klipschTotalSent());
-    json += ",\"repeat_frames_sent\":" + String(klipschRepeatFramesSent());
-    json += ",\"last_sent_cmd\":\"" + hexCommand(klipschLastSentCommand()) + "\"";
-    json += ",\"last_sent_ms\":" + String(klipschLastSentMillis()) + "}";
-    httpServer.send(200, "application/json", json);
+    StaticJsonDocument<768> doc;
+    doc["ok"] = true;
+    doc["tx_gpio"] = 25;
+    doc["rx_gpio"] = 26;
+    doc["address"] = "0x02";
+    doc["transport"] = "wired_demodulated_nec";
+    doc["active_low_at_speaker"] = true;
+    doc["carrier_enabled"] = false;
+    doc["output_ready"] = klipschTxReady();
+    doc["encoding"] = "bit_reversed_logical_nec";
+    doc["queue_depth"] = klipschQueueDepth();
+    doc["commands_sent"] = klipschTotalSent();
+    doc["repeat_frames_sent"] = klipschRepeatFramesSent();
+    doc["last_sent_cmd"] = hexCommand(klipschLastSentCommand());
+    doc["last_sent_ms"] = klipschLastSentMillis();
+    sendJson(200, doc);
 }
 
 void handleKlipschRequest()
@@ -532,92 +572,82 @@ void configureHttpRoutes()
 
     httpServer.on("/health", HTTP_GET, []()
     {
-        String json = "{";
-        json += "\"ok\":true,";
-        json += "\"device\":\"" + String(HOSTNAME) + "\",";
-        json += "\"role\":\"shopshell-hardware-controller\",";
-        json += "\"ip\":\"" + WiFi.localIP().toString() + "\",";
-        json += "\"wifi_status\":\"" + String(wifiStatusName(WiFi.status())) + "\",";
-        json += "\"rssi\":" + String(WiFi.RSSI()) + ",";
-        json += "\"wifi_led_gpio\":" + String(WIFI_STATUS_LED_PIN) + ",";
-        json += "\"wifi_led_on\":" + String(WiFi.status() == WL_CONNECTED ? "true" : "false") + ",";
-        json += "\"uptime_ms\":" + String(millis()) + ",";
-        json += "\"viewsonic_ip\":\"" + VIEWSONIC_IP.toString() + "\",";
-        json += "\"viewsonic_port\":" + String(VIEWSONIC_TCP_PORT) + ",";
-        json += "\"serial_bridge_baud\":" + String(SERIAL_BAUD) + ",";
-        json += "\"firmware\":\"" + String(FIRMWARE_ID) + "\",";
-        json += "\"mqtt_connected\":" + String(telemetry.connected() ? "true" : "false") + ",";
-        json += "\"mqtt_device_id\":\"" + telemetry.deviceId() + "\",";
-        json += "\"mqtt_state_topic\":\"" + telemetry.stateTopic() + "\",";
-        json += "\"audio_bootstrap\":\"" + String(audioBootstrapStageName()) + "\"";
-        json += "}";
-        httpServer.send(200, "application/json", json);
+        StaticJsonDocument<1536> doc;
+        doc["ok"] = true;
+        doc["device"] = HOSTNAME;
+        doc["role"] = "shopshell-hardware-controller";
+        doc["ip"] = WiFi.localIP().toString();
+        doc["wifi_status"] = wifiStatusName(WiFi.status());
+        doc["rssi"] = WiFi.RSSI();
+        doc["wifi_led_gpio"] = WIFI_STATUS_LED_PIN;
+        doc["wifi_led_on"] = WiFi.status() == WL_CONNECTED;
+        doc["uptime_ms"] = millis();
+        doc["viewsonic_ip"] = VIEWSONIC_IP.toString();
+        doc["viewsonic_port"] = VIEWSONIC_TCP_PORT;
+        doc["serial_bridge_baud"] = SERIAL_BAUD;
+        doc["firmware"] = FIRMWARE_ID;
+        doc["mqtt_connected"] = telemetry.connected();
+        doc["mqtt_device_id"] = telemetry.deviceId();
+        doc["mqtt_state_topic"] = telemetry.stateTopic();
+        doc["audio_bootstrap"] = audioBootstrapStageName();
+        doc["mqtt_loop_last_ms"] = telemetryLoopLastMs;
+        doc["mqtt_loop_max_ms"] = telemetryLoopMaxMs;
+        sendJson(200, doc);
     });
 
     httpServer.on("/viewsonic/status", HTTP_GET, []()
     {
-        String json = "{\"ok\":true,";
-        json += "\"address\":\"" + VIEWSONIC_IP.toString() + ":" + String(VIEWSONIC_TCP_PORT) + "\",";
-        json += "\"last_ok\":" + String(viewSonic.lastOk() ? "true" : "false") + ",";
-        json += "\"last_command\":\"" + viewSonic.lastCommand() + "\",";
-        json += "\"last_reply\":\"" + viewSonic.lastReply() + "\",";
-        json += "\"last_attempt_ms\":" + String(viewSonic.lastAttemptMs()) + "}";
-        httpServer.send(200, "application/json", json);
+        StaticJsonDocument<768> doc;
+        doc["ok"] = true;
+        doc["address"] = VIEWSONIC_IP.toString() + ":" + String(VIEWSONIC_TCP_PORT);
+        addViewSonicDiagnostics(doc.as<JsonObject>());
+        sendJson(200, doc);
     });
 
     httpServer.on("/viewsonic/input/status", HTTP_GET, []()
     {
-        String source;
-        String rawValue;
+        String source, rawValue;
         bool signalDetected = false;
-
-        if (!viewSonic.getInput(source, signalDetected, rawValue))
-        {
-            jsonError(502, "ViewSonic input query failed");
-            return;
-        }
-
-        String json = "{\"ok\":true,";
-        json += "\"source\":\"" + source + "\",";
-        json += "\"signal_detected\":" + String(signalDetected ? "true" : "false") + ",";
-        json += "\"raw_value\":\"" + rawValue + "\"}";
-        httpServer.send(200, "application/json", json);
+        bool ok = viewSonic.getInput(source, signalDetected, rawValue);
+        StaticJsonDocument<1024> doc;
+        doc["ok"] = ok;
+        if (ok) {
+            doc["source"] = source;
+            doc["signal_detected"] = signalDetected;
+            doc["raw_value"] = rawValue;
+        } else doc["error"] = "ViewSonic input query failed";
+        addViewSonicDiagnostics(doc.as<JsonObject>());
+        sendJson(ok ? 200 : 502, doc);
     });
 
     httpServer.on("/viewsonic/input/dp", HTTP_POST, []()
     {
-        if (viewSonic.setDisplayPort()) sendJsonOk("viewsonic/input/dp");
-        else jsonError(502, "ViewSonic DisplayPort selection failed");
+        sendViewSonicResult(viewSonic.setDisplayPort(), "viewsonic/input/dp");
     });
 
     httpServer.on("/viewsonic/input/hdmi1", HTTP_POST, []()
     {
-        if (viewSonic.setHdmi1()) sendJsonOk("viewsonic/input/hdmi1");
-        else jsonError(502, "ViewSonic HDMI1 selection failed");
+        sendViewSonicResult(viewSonic.setHdmi1(), "viewsonic/input/hdmi1");
     });
 
     httpServer.on("/viewsonic/mute/on", HTTP_POST, []()
     {
-        if (viewSonic.setMute(true)) sendJsonOk("viewsonic/mute/on");
-        else jsonError(502, "ViewSonic mute command failed");
+        sendViewSonicResult(viewSonic.setMute(true), "viewsonic/mute/on");
     });
 
     httpServer.on("/viewsonic/mute/off", HTTP_POST, []()
     {
-        if (viewSonic.setMute(false)) sendJsonOk("viewsonic/mute/off");
-        else jsonError(502, "ViewSonic unmute command failed");
+        sendViewSonicResult(viewSonic.setMute(false), "viewsonic/mute/off");
     });
 
     httpServer.on("/viewsonic/power/on", HTTP_POST, []()
     {
-        if (viewSonic.setPowerOn()) sendJsonOk("viewsonic/power/on");
-        else jsonError(502, "ViewSonic power-on command failed");
+        sendViewSonicResult(viewSonic.setPowerOn(), "viewsonic/power/on");
     });
 
     httpServer.on("/viewsonic/standby", HTTP_POST, []()
     {
-        if (viewSonic.setStandby()) sendJsonOk("viewsonic/standby");
-        else jsonError(502, "ViewSonic standby command failed");
+        sendViewSonicResult(viewSonic.setStandby(), "viewsonic/standby");
     });
 
     httpServer.on("/system/audio/bootstrap", HTTP_POST, []()
@@ -633,14 +663,16 @@ void configureHttpRoutes()
 
     httpServer.on("/system/startup/status", HTTP_GET, []()
     {
-        String json = "{\"ok\":true,";
-        json += "\"audio_stage\":\"" + String(audioBootstrapStageName()) + "\",";
-        json += "\"audio_error\":\"" + audioBootstrapError + "\",";
-        json += "\"klipsch_queue_depth\":" + String(klipschQueueDepth()) + ",";
-        json += "\"viewsonic_last_ok\":" + String(viewSonic.lastOk() ? "true" : "false") + ",";
-        json += "\"viewsonic_last_command\":\"" + viewSonic.lastCommand() + "\",";
-        json += "\"viewsonic_last_reply\":\"" + viewSonic.lastReply() + "\"}";
-        httpServer.send(200, "application/json", json);
+        StaticJsonDocument<768> doc;
+        doc["ok"] = true;
+        doc["audio_stage"] = audioBootstrapStageName();
+        doc["audio_error"] = audioBootstrapError;
+        doc["klipsch_queue_depth"] = klipschQueueDepth();
+        doc["viewsonic_last_ok"] = viewSonic.lastOk();
+        doc["viewsonic_last_command"] = viewSonic.lastCommand();
+        doc["viewsonic_last_reply"] = viewSonic.lastReply();
+        doc["viewsonic_last_result"] = viewSonic.lastResult();
+        sendJson(200, doc);
     });
 
     httpServer.on("/system/shutdown", HTTP_POST, []()
@@ -648,21 +680,21 @@ void configureHttpRoutes()
         // CEC "display off -> player off" is enabled on the ViewSonic. Putting
         // the panel into standby therefore gives attached CEC-capable sources
         // a clean appliance-style shutdown signal before station AC is removed.
-        if (viewSonic.setStandby()) sendJsonOk("system/shutdown");
-        else jsonError(502, "ViewSonic standby command failed");
+        sendViewSonicResult(viewSonic.setStandby(), "system/shutdown");
     });
 
     httpServer.on("/ir/last", HTTP_GET, []()
     {
-        String json = "{\"rx_gpio\":26,\"count\":" + String(irReceiveCount);
-        json += ",\"protocol\":\"" + irLastProtocol + "\"";
-        json += ",\"code\":\"" + irLastCode + "\"";
-        json += ",\"address\":\"" + irLastAddress + "\"";
-        json += ",\"command\":\"" + irLastCommand + "\"";
-        json += ",\"bits\":" + String(irLastBits);
-        json += ",\"last_seen_ms\":" + String(irLastSeenMs);
-        json += "}";
-        httpServer.send(200, "application/json", json);
+        StaticJsonDocument<768> doc;
+        doc["rx_gpio"] = IR_RX_PIN;
+        doc["count"] = irReceiveCount;
+        doc["protocol"] = irLastProtocol;
+        doc["code"] = irLastCode;
+        doc["address"] = irLastAddress;
+        doc["command"] = irLastCommand;
+        doc["bits"] = irLastBits;
+        doc["last_seen_ms"] = irLastSeenMs;
+        sendJson(200, doc);
     });
 
     httpServer.onNotFound([]()
@@ -687,6 +719,7 @@ void beginWiFi()
 
     WiFi.persistent(false);
     WiFi.mode(WIFI_STA);
+    WiFi.setSleep(false); // Mains-powered controller: prioritize responsiveness.
     WiFi.setHostname(HOSTNAME);
     WiFi.setAutoReconnect(true);
 
@@ -815,7 +848,12 @@ void loop()
 {
     processNetworkState();
     processAudioBootstrap();
+    const uint32_t telemetryStart = millis();
     telemetry.loop(networkServicesStarted && WiFi.status() == WL_CONNECTED);
+    telemetryLoopLastMs = millis() - telemetryStart;
+    if (telemetryLoopLastMs > telemetryLoopMaxMs) telemetryLoopMaxMs = telemetryLoopLastMs;
+    if (telemetryLoopLastMs > 100)
+        Serial.printf("MQTT telemetry blocked loop for %lu ms\n", (unsigned long)telemetryLoopLastMs);
 
     if (networkServicesStarted)
     {

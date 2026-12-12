@@ -19,6 +19,11 @@ public:
     const String &lastCommand() const { return _lastCommand; }
     const String &lastReply() const { return _lastReply; }
     uint32_t lastAttemptMs() const { return _lastAttemptMs; }
+    uint32_t lastConnectMs() const { return _lastConnectMs; }
+    uint32_t lastWriteMs() const { return _lastWriteMs; }
+    uint32_t lastReadMs() const { return _lastReadMs; }
+    uint32_t lastTotalMs() const { return _lastTotalMs; }
+    const char *lastResult() const { return _lastResult; }
 
 private:
     bool sendSetCommand(
@@ -36,4 +41,8 @@ private:
     String _lastCommand = "none";
     String _lastReply = "none";
     uint32_t _lastAttemptMs = 0;
+    uint32_t _lastConnectMs = 0, _lastWriteMs = 0, _lastReadMs = 0, _lastTotalMs = 0;
+    const char *_lastResult = "not_tested";
+    bool transact(const char *command, char expectedCommandCode,
+                  String &value, bool acceptSuccessfulWriteWithoutReply);
 };

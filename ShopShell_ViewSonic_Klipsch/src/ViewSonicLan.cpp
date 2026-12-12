@@ -1,4 +1,6 @@
 #include "ViewSonicLan.h"
+#include <lwip/sockets.h>
+#include <errno.h>
 
 ViewSonicLanControl::ViewSonicLanControl(
     IPAddress address,
@@ -87,142 +89,101 @@ bool ViewSonicLanControl::getInput(
     return true;
 }
 
-bool ViewSonicLanControl::sendSetCommand(
-    const char *command,
-    bool acceptSuccessfulWriteWithoutReply)
-{
-    _lastAttemptMs = millis();
-    _lastCommand = command;
-    _lastCommand.replace("\r", "<CR>");
-    _lastReply = "none";
-    _lastOk = false;
-
-    if (WiFi.status() != WL_CONNECTED)
-    {
-        _lastReply = "wifi_disconnected";
-        return false;
-    }
-
-    WiFiClient client;
-    if (!client.connect(_address, _port))
-    {
-        _lastReply = "connect_failed";
-        return false;
-    }
-
-    const size_t commandLength = strlen(command);
-    const size_t written = client.print(command);
-    client.flush();
-
-    if (written != commandLength)
-    {
-        client.stop();
-        _lastReply = "write_failed";
-        return false;
-    }
-
-    const uint32_t started = millis();
-    String reply;
-    while (static_cast<uint32_t>(millis() - started) < _timeoutMs)
-    {
-        while (client.available())
-        {
-            const char ch = static_cast<char>(client.read());
-            reply += ch;
-            if (ch == '\r')
-            {
-                client.stop();
-                _lastReply = reply;
-                _lastReply.replace("\r", "<CR>");
-                // Set-function valid reply for display ID 01 is 401+<CR>.
-                _lastOk = reply.startsWith("401+");
-                return _lastOk;
-            }
-        }
-        delay(1);
-    }
-
-    client.stop();
-
-    if (acceptSuccessfulWriteWithoutReply && reply.isEmpty())
-    {
-        _lastReply = "sent_no_ack";
-        _lastOk = true;
-        return true;
-    }
-
-    _lastReply = reply.isEmpty() ? "timeout" : reply;
-    _lastReply.replace("\r", "<CR>");
-    return false;
+namespace {
+constexpr uint32_t CONNECT_MS = 1000;
+constexpr uint32_t WRITE_MS = 250;
+constexpr size_t MAX_REPLY_BYTES = 64;
 }
 
-bool ViewSonicLanControl::sendGetCommand(
-    const char *command,
-    char expectedCommandCode,
-    String &value)
+bool ViewSonicLanControl::sendSetCommand(const char *command, bool allowNoAck)
+{
+    String unused;
+    return transact(command, '\0', unused, allowNoAck);
+}
+
+bool ViewSonicLanControl::sendGetCommand(const char *command, char expectedCode, String &value)
+{
+    return transact(command, expectedCode, value, false);
+}
+
+bool ViewSonicLanControl::transact(const char *command, char expectedCode,
+                                 String &value, bool allowNoAck)
 {
     _lastAttemptMs = millis();
+    _lastConnectMs = _lastWriteMs = _lastReadMs = _lastTotalMs = 0;
     _lastCommand = command;
     _lastCommand.replace("\r", "<CR>");
     _lastReply = "none";
     _lastOk = false;
+    _lastResult = "failed";
     value = "";
-
-    if (WiFi.status() != WL_CONNECTED)
-    {
-        _lastReply = "wifi_disconnected";
-        return false;
-    }
-
     WiFiClient client;
-    if (!client.connect(_address, _port))
-    {
-        _lastReply = "connect_failed";
-        return false;
-    }
-
-    const size_t commandLength = strlen(command);
-    const size_t written = client.print(command);
-    client.flush();
-
-    if (written != commandLength)
-    {
+    auto finish = [&](bool ok, const char *result, const String &reply) {
         client.stop();
-        _lastReply = "write_failed";
-        return false;
+        _lastReply = reply;
+        _lastReply.replace("\r", "<CR>");
+        _lastOk = ok;
+        _lastResult = result;
+        _lastTotalMs = millis() - _lastAttemptMs;
+        Serial.printf("ViewSonic %s result=%s connect=%lu write=%lu reply=%lu total=%lu ms\n",
+                      _lastCommand.c_str(), result, (unsigned long)_lastConnectMs,
+                      (unsigned long)_lastWriteMs, (unsigned long)_lastReadMs,
+                      (unsigned long)_lastTotalMs);
+        return ok;
+    };
+    if (WiFi.status() != WL_CONNECTED)
+        return finish(false, "failed", "wifi_disconnected");
+
+    uint32_t start = millis();
+    bool connected = client.connect(_address, _port, CONNECT_MS);
+    _lastConnectMs = millis() - start;
+    if (!connected)
+        return finish(false, "failed", "connect_failed");
+
+    // One bounded TCP write. Do not replay a command or flush the receive buffer.
+    start = millis();
+    const size_t length = strlen(command);
+    size_t written = 0;
+    while (written < length && uint32_t(millis() - start) < WRITE_MS) {
+        int n = ::send(client.fd(), command + written, length - written, MSG_DONTWAIT);
+        if (n > 0) written += static_cast<size_t>(n);
+        else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) break;
+        else delay(1);
     }
+    _lastWriteMs = millis() - start;
+    if (written != length)
+        return finish(false, "failed", written == 0 ? "write_failed" : "partial_write");
 
-    const uint32_t started = millis();
+    start = millis();
     String reply;
-    while (static_cast<uint32_t>(millis() - started) < _timeoutMs)
-    {
-        while (client.available())
-        {
-            const char ch = static_cast<char>(client.read());
-            reply += ch;
-            if (ch == '\r')
-            {
-                client.stop();
-                _lastReply = reply;
-                _lastReply.replace("\r", "<CR>");
-
-                if (reply.length() < 9 ||
-                    !reply.startsWith("801r") ||
-                    reply[4] != expectedCommandCode)
-                {
-                    return false;
+    while (uint32_t(millis() - start) < _timeoutMs) {
+        while (client.available() && uint32_t(millis() - start) < _timeoutMs) {
+            int b = client.read();
+            if (b < 0) break;
+            reply += static_cast<char>(b);
+            if (reply.length() > MAX_REPLY_BYTES) {
+                _lastReadMs = millis() - start;
+                return finish(false, "failed", "reply_too_long");
+            }
+            if (b == '\r') {
+                _lastReadMs = millis() - start;
+                if (expectedCode == '\0') {
+                    bool ok = reply == "401+\r";
+                    return finish(ok, ok ? "acknowledged" : "failed", reply);
                 }
-
-                value = reply.substring(5, 8);
-                _lastOk = value.length() == 3;
-                return _lastOk;
+                bool ok = reply.length() == 9 && reply.startsWith("801r") &&
+                          reply[4] == expectedCode;
+                if (ok) value = reply.substring(5, 8);
+                return finish(ok, ok ? "acknowledged" : "failed", reply);
             }
         }
+        if (!client.connected()) break;
         delay(1);
     }
-
-    client.stop();
-    _lastReply = reply.isEmpty() ? "timeout" : reply;
-    _lastReply.replace("\r", "<CR>");
-    return false;
+    _lastReadMs = millis() - start;
+    // Existing IFP6570 standby policy: full write with no response may mean
+    // the panel shut its TCP service down. Report this explicitly, not as ACK.
+    if (allowNoAck && reply.isEmpty())
+        return finish(true, "sent_no_ack", "sent_no_ack");
+    return finish(false, "failed", reply.isEmpty() ? String("timeout") : reply);
 }
