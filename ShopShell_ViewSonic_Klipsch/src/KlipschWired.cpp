@@ -15,7 +15,7 @@ namespace {
 constexpr gpio_num_t TX_PIN = GPIO_NUM_25;
 constexpr rmt_channel_t TX_CHANNEL = RMT_CHANNEL_0;
 constexpr uint16_t NEC_ADDRESS = 0x02;
-constexpr uint8_t MAX_QUEUE = 32;
+constexpr uint8_t MAX_QUEUE = 96;
 constexpr uint32_t FIRST_TO_NEXT_REPEAT_MS = 110;
 constexpr uint32_t INTER_PRESS_MS = 135;
 constexpr uint16_t NEC_LEADER_MARK_US = 9000;
@@ -46,7 +46,7 @@ const KlipschCommand commands[] = {
 };
 static_assert(sizeof(commands) / sizeof(commands[0]) == 15, "Unexpected Klipsch command count");
 
-struct QueuedNEC { uint8_t command; uint8_t repeats; };
+struct QueuedNEC { uint8_t command; uint8_t repeats; uint16_t intervalMs; };
 QueuedNEC queue[MAX_QUEUE];
 uint8_t qHead = 0, qTail = 0, qSize = 0;
 bool txReady = false;
@@ -57,6 +57,8 @@ uint32_t pressesSent = 0;
 uint32_t repeatFramesSent = 0;
 uint32_t lastTxMs = 0;
 uint8_t lastTxCmd = 0;
+uint16_t bootUp=0, bootDown=0, bootOptical=0;
+uint32_t bootLastUs=0, bootMinGapUs=0;
 
 // NEC address/command logical bytes to same raw representation as
 // IRremoteESP8266::encodeNEC(0x02, cmd). sendNEC sends raw MSB first.
@@ -163,10 +165,10 @@ const KlipschCommand *findKlipschCommand(String key) {
     return nullptr;
 }
 
-bool queueKlipschWired(uint8_t command, uint8_t count, uint8_t repeats) {
-    if (!txReady || !count || count > 10 || repeats > 5 || count > MAX_QUEUE - qSize) return false;
+bool queueKlipschWired(uint8_t command, uint8_t count, uint8_t repeats, uint16_t intervalMs) {
+    if (!txReady || !count || count > 10 || repeats > 5 || count > MAX_QUEUE - qSize || (intervalMs != INTER_PRESS_MS && intervalMs != 250) || (intervalMs == 250 && repeats)) return false;
     for (uint8_t i = 0; i < count; ++i) {
-        queue[qTail] = {command, repeats};
+        queue[qTail] = {command, repeats, intervalMs};
         qTail = (qTail + 1) % MAX_QUEUE;
         ++qSize;
     }
@@ -188,7 +190,15 @@ void processKlipschWired() {
     }
     if (!qSize || static_cast<int32_t>(now - nextEligibleMs) < 0 || !hardwareIdle()) return;
     const QueuedNEC tx = queue[qHead];
+    const uint32_t pressUs = micros();
     if (!transmitFull(tx.command)) return;
+    if(tx.intervalMs==250){
+        if(tx.command==0x1C || tx.command==0x07){
+            if(bootUp+bootDown){uint32_t gap=pressUs-bootLastUs;if(!bootMinGapUs||gap<bootMinGapUs)bootMinGapUs=gap;}
+            bootLastUs=pressUs;
+            if(tx.command==0x1C)++bootUp;else ++bootDown;
+        }else if(tx.command==0x00)++bootOptical;
+    }
     qHead = (qHead + 1) % MAX_QUEUE;
     --qSize;
     ++pressesSent;
@@ -196,7 +206,8 @@ void processKlipschWired() {
     lastTxMs = now;
     repeatsRemaining = tx.repeats;
     nextRepeatMs = now + FIRST_TO_NEXT_REPEAT_MS;
-    nextEligibleMs = now + INTER_PRESS_MS;
+    // One extra tick prevents millisecond truncation shortening the boot gap.
+    nextEligibleMs = millis() + tx.intervalMs + (tx.intervalMs==250 ? 1 : 0);
     Serial.printf("WIRED NEC addr=0x02 cmd=0x%02X raw=0x%08lX repeats=%u queued=%u\n",
                   tx.command, static_cast<unsigned long>(klipschRawNEC(tx.command)),
                   tx.repeats, qSize);
@@ -208,3 +219,10 @@ uint32_t klipschRepeatFramesSent() { return repeatFramesSent; }
 uint8_t klipschLastSentCommand() { return lastTxCmd; }
 uint32_t klipschLastSentMillis() { return lastTxMs; }
 bool klipschTxReady() { return txReady; }
+
+bool klipschIsIdle(){return txReady && !qSize && !repeatsRemaining && hardwareIdle();}
+void klipschResetBootStats(){bootUp=bootDown=bootOptical=0;bootLastUs=bootMinGapUs=0;}
+uint16_t klipschBootUpSent(){return bootUp;}
+uint16_t klipschBootDownSent(){return bootDown;}
+uint16_t klipschBootOpticalSent(){return bootOptical;}
+uint32_t klipschBootMinGapUs(){return bootMinGapUs;}

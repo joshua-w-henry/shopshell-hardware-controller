@@ -17,10 +17,17 @@ size_t klipschCommandCount();
 const KlipschCommand *klipschCommandAt(size_t index);
 const KlipschCommand *findKlipschCommand(String name);
 uint32_t klipschRawNEC(uint8_t command);
-bool queueKlipschWired(uint8_t command, uint8_t count = 1, uint8_t repeats = 0);
+bool queueKlipschWired(uint8_t command, uint8_t count = 1, uint8_t repeats = 0, uint16_t intervalMs = 135);
 uint8_t klipschQueueDepth();
 uint32_t klipschTotalSent();
 uint32_t klipschRepeatFramesSent();
 uint8_t klipschLastSentCommand();
 uint32_t klipschLastSentMillis();
 bool klipschTxReady();
+
+bool klipschIsIdle();
+void klipschResetBootStats();
+uint16_t klipschBootUpSent();
+uint16_t klipschBootDownSent();
+uint16_t klipschBootOpticalSent();
+uint32_t klipschBootMinGapUs();

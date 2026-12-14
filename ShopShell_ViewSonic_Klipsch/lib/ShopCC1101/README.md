@@ -1,0 +1,1 @@
+Local test fork of LSatan/SmartRC-CC1101-Driver-Lib v2.5.7 (b8c6af4c7c2214cd77a4e9b2e2cb37b24b393605). Original license retained. Eight SPI ready waits bounded to 5 ms; latch failure. No changes to RF register values or packet encoding.
