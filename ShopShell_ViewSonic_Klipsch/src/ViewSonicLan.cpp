@@ -26,7 +26,18 @@ bool ViewSonicLanControl::setStandby()
 bool ViewSonicLanControl::setPowerOn()
 {
     // IFP70 Set Power: s ! 001 = on
-    return sendSetCommand("801s!001\r");
+        // Sleep-mode wake was physically verified with a full write and no reply.
+    // Report sent_no_ack, not confirmed panel state. Do not retry.
+    return sendSetCommand("801s!001\r", true);
+}
+
+bool ViewSonicLanControl::getPower(bool &on, String &rawValue)
+{
+    // Report protocol system power, not physical backlight state.
+    if (!sendGetCommand("801gl000\r", 'l', rawValue)) return false;
+    if (rawValue!="000" && rawValue!="001") return false;
+    on=rawValue=="001";
+    return true;
 }
 
 bool ViewSonicLanControl::setMute(bool muted)

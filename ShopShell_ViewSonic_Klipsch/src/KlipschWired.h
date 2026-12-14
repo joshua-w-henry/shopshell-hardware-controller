@@ -26,6 +26,7 @@ uint32_t klipschLastSentMillis();
 bool klipschTxReady();
 
 bool klipschIsIdle();
+void klipschCancelPending();
 void klipschResetBootStats();
 uint16_t klipschBootUpSent();
 uint16_t klipschBootDownSent();

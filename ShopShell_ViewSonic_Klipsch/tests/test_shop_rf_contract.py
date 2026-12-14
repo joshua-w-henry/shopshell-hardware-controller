@@ -29,3 +29,12 @@ assert 'timer_4h",{12,1},{15,1},2' in shop_map
 assert "localStorage" in page and "Export JSON" in page
 assert "Physical pass" in page and "No response / fail" in page
 print("PASS: two shop fan catalogs, pin/RMT separation, bounded SPI waits, explicit RF POST, observation log")
+
+assert "ELECHOUSE_cc1101.SetRx(" not in rf
+assert "ELECHOUSE_cc1101.goSleep();" in rf
+assert "sleepCommanded=false;" in rf
+assert 'd["radio_sleep_commanded"]=sleepCommanded' in rf
+assert "if(responsive&&!shopCc1101Faulted())sleepRadio();" in rf
+assert "uint32_t(micros()-t)<5000" in rf
+assert "else if(ready&&!sleepCommanded)" in rf
+print("PASS: TX on demand, sleep requested after configuration/TX, bounded wake probe, no RX")

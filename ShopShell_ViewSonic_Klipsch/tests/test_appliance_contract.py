@@ -45,7 +45,7 @@ assert "viewSonic.setStandby()" in MAIN
 assert "if (allowNoAck && reply.isEmpty())" in VIEWSONIC
 assert '"sent_no_ack"' in VIEWSONIC
 assert "FIRMWARE_ID" in MAIN
-assert "ShopShell_ViewSonic_Klipsch_v3.7-audio-baseline" in (ROOT / "src" / "ControllerConfig.h").read_text(encoding="utf-8")
+assert "ShopShell_ViewSonic_Klipsch_v3.8-rc3-panel-wake" in (ROOT / "src" / "ControllerConfig.h").read_text(encoding="utf-8")
 
 # Cold-boot invariant: automatic audio bootstrap must not touch the
 # ViewSonic mute state. Manual mute routes remain available for diagnostics.
@@ -71,3 +71,20 @@ print("PASS: ViewSonic + appliance boot/shutdown contract")
 print("  ViewSonic mute state untouched -> 35 up + 25 down at >=250ms -> Optical")
 print("  ViewSonic standby exposed for coordinated shutdown")
 print("  ViewSonic DP/HDMI1 set + input readback exposed")
+
+assert 'shopAvPowerBegin(esp_reset_reason()==ESP_RST_POWERON)' in MAIN
+assert '"/system/audio/ensure"' in MAIN
+assert 'p.takeRequest()' in MAIN and 'klipschCancelPending()' in MAIN
+assert 'if(!audioBootstrapInProgress()) ArduinoOTA.handle();' in MAIN
+power = (ROOT / "src/ShopAvPower.cpp").read_text(encoding="utf-8")
+assert 'stat/s31-06/POWER' in power and 'stat/s31-06/STATUS11' in power
+assert 'publish(QUERY,"11",false)' in power and 'cmnd/s31-06/STATUS' in power
+assert 'cmnd/s31-06/POWER' not in power
+print("PASS: power-aware startup contract, read-only relay observation, cancellation, no OTA during ramp")
+
+assert 'sendSetCommand("801s!001\\r", true)' in VIEWSONIC
+assert 'sendGetCommand("801gl000\\r"' in VIEWSONIC
+assert '"/viewsonic/power/status"' in MAIN
+assert 'doc["backlight_state"]="unknown"' in MAIN
+assert 'doc["acknowledged"]' in MAIN
+print("PASS: ViewSonic wake sent-no-ack handling and separate system power readback")

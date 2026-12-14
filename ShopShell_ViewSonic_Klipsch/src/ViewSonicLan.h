@@ -10,6 +10,7 @@ public:
 
     bool setStandby();
     bool setPowerOn();
+    bool getPower(bool &on, String &rawValue);
     bool setMute(bool muted);
     bool setDisplayPort();
     bool setHdmi1();

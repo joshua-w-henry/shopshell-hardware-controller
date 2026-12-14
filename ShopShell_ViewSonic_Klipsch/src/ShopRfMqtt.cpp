@@ -1,5 +1,6 @@
 #include "ShopRfMqtt.h"
 #include "ShopRf.h"
+#include "ShopAvPower.h"
 #include "ControllerConfig.h"
 #include "uu2022.h"
 #include "wayne_fan32.h"
@@ -35,6 +36,7 @@ void report(const String& device,const String& cmd,const char* result,uint32_t i
   sendJson(base+"/"+device+"/result",d,false);
 }
 void receive(char* topic,byte* payload,unsigned int length){
+  if(shopAvPowerReceive(topic,payload,length))return;
   // PubSubClient has no retained-message flag in callback. Fresh random session
   // topics are subscribed only after each clean MQTT reconnect, so stale retained
   // commands on previous sessions cannot be replayed. HA retain=false.

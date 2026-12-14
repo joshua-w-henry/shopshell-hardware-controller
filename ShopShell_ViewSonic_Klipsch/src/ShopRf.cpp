@@ -14,7 +14,7 @@ constexpr rmt_channel_t CH=RMT_CHANNEL_4;
 constexpr unsigned MAX_ITEMS=660;
 rmt_item32_t wave[MAX_ITEMS];
 size_t used=0;
-bool ready=false,busy=false,installed=false,updating=false;
+bool ready=false,busy=false,installed=false,updating=false,sleepCommanded=false;
 uint8_t counter=4,version=0xff;
 uint32_t started=0, serialId=0;
 String lastDevice,lastCommand,lastPackets,lastResult="not_sent";
@@ -24,15 +24,21 @@ WebServer* web=nullptr;
 
 // Bounded SPI presence check before using the bench-proven driver.
 bool probe() {
+  sleepCommanded=false;
   SPI.begin(RF_SCK,RF_MISO,RF_MOSI,CS);
   SPI.beginTransaction(SPISettings(1000000,MSBFIRST,SPI_MODE0));
   digitalWrite(CS,LOW);
   uint32_t t=micros();
-  while(digitalRead(RF_MISO) && uint32_t(micros()-t)<2000) delayMicroseconds(2);
+  while(digitalRead(RF_MISO) && uint32_t(micros()-t)<5000) delayMicroseconds(2);
   bool ok=!digitalRead(RF_MISO);
   if(ok){SPI.transfer(0xF1);version=SPI.transfer(0);}
   digitalWrite(CS,HIGH);SPI.endTransaction();SPI.end();
   return ok && version!=0 && version!=0xff && !shopCc1101Faulted();
+}
+void sleepRadio() {
+  ELECHOUSE_cc1101.goSleep();
+  sleepCommanded=!shopCc1101Faulted();
+  if(!sleepCommanded)ready=false;
 }
 void configure() {
   ELECHOUSE_cc1101.setSidle();
@@ -42,7 +48,7 @@ void configure() {
   ELECHOUSE_cc1101.setRxBW(270.0);
   ELECHOUSE_cc1101.setDRate(5.0);
   ELECHOUSE_cc1101.setSyncMode(0);
-  ELECHOUSE_cc1101.SetRx();
+  pinMode(DATA,INPUT_PULLDOWN);sleepRadio();
 }
 template<typename P> bool append(const P* p,size_t n,unsigned reps) {
   if(n%2 || used+(n/2)*reps>MAX_ITEMS)return false;
@@ -53,15 +59,15 @@ template<typename P> bool append(const P* p,size_t n,unsigned reps) {
   }
   return true;
 }
-void finish(bool ok,bool restore=true) {
-  if(probe())ELECHOUSE_cc1101.setSidle();
+void finish(bool ok) {
+  const bool responsive=probe();
+  if(responsive)ELECHOUSE_cc1101.setSidle();
   if(installed){rmt_tx_stop(CH);rmt_driver_uninstall(CH);installed=false;}
-  pinMode(DATA,INPUT);
-  if(probe()){ELECHOUSE_cc1101.setSidle();if(restore)configure();}
+  pinMode(DATA,INPUT_PULLDOWN);
+  if(responsive&&!shopCc1101Faulted())sleepRadio();
   else {ready=false;ok=false;}
-  if(shopCc1101Faulted()){ready=false;ok=false;}
   busy=false;
-  lastResult=ok?"sent_unverified":"tx_error";
+  lastResult=ok&&ready&&sleepCommanded?"sent_unverified":"tx_error";
 }
 void respond(int status,JsonDocument& doc) {
   String body;serializeJson(doc,body);web->sendHeader("Cache-Control","no-store");
@@ -73,7 +79,7 @@ void error(int status,const char* msg) {
 void status() {
   StaticJsonDocument<768> d;
   d["ok"]=true;d["radio_ready"]=ready;d["busy"]=busy;d["updating"]=updating;
-  d["version_register"]=version;d["frequency_mhz"]=433.92;d["counter"]=counter;
+  d["radio_mode"]="tx_on_demand";d["radio_sleep_commanded"]=sleepCommanded;d["version_register"]=version;d["frequency_mhz"]=433.92;d["counter"]=counter;
   d["tx_id"]=serialId;d["last_device"]=lastDevice;d["last_command"]=lastCommand;
   d["packets"]=lastPackets;d["repeats"]=lastRepeats;d["power_dbm"]=lastPower;
   d["result"]=lastResult;d["fan_feedback"]=false;
@@ -114,7 +120,7 @@ int startCommand(const String& device,const String& cmd,int reps,int power,int s
   for(unsigned j=0;j<n;j++){char hex[12];snprintf(hex,sizeof(hex),"%08lX",(unsigned long)values[j]);if(j)lastPackets+=",";lastPackets+=hex;}
   ++serialId;lastRepeats=reps;lastPower=power;lastResult="starting";
   ELECHOUSE_cc1101.setSidle();ELECHOUSE_cc1101.setPA(power);
-  if(shopCc1101Faulted()){ready=false;return fail(503,"CC1101 SPI fault");}
+  if(shopCc1101Faulted()){finish(false);return fail(503,"CC1101 SPI fault");}
   pinMode(DATA,INPUT_PULLDOWN);
   rmt_config_t cfg=RMT_DEFAULT_CONFIG_TX((gpio_num_t)DATA,CH);
   cfg.clk_div=80;cfg.mem_block_num=4;
@@ -152,7 +158,7 @@ void catalog(){
 }
 }
 void shopRfBegin(){
-  pinMode(DATA,INPUT);pinMode(GDO2,INPUT);pinMode(CS,OUTPUT);digitalWrite(CS,HIGH);
+  pinMode(DATA,INPUT_PULLDOWN);pinMode(GDO2,INPUT);pinMode(CS,OUTPUT);digitalWrite(CS,HIGH);
   SPI.begin(RF_SCK,RF_MISO,RF_MOSI,CS);
   if(probe()){
     ELECHOUSE_cc1101.setSpiPin(RF_SCK,RF_MISO,RF_MOSI,CS);ELECHOUSE_cc1101.setGDO0(DATA);
@@ -174,8 +180,8 @@ void shopRfRoutes(WebServer& server){
   server.on("/rf/commands",HTTP_GET,catalog);
   server.on("/rf/send",HTTP_POST,sendCommand);
 }
-void shopRfOtaStart(){updating=true;if(busy)finish(false,false);else if(ready&&probe())ELECHOUSE_cc1101.setSidle();}
-void shopRfOtaError(){updating=false;if(ready&&probe())configure();}
+void shopRfOtaStart(){updating=true;if(busy)finish(false);else if(ready&&!sleepCommanded){if(probe())sleepRadio();else ready=false;}}
+void shopRfOtaError(){updating=false;if(ready&&!sleepCommanded){if(probe())sleepRadio();else ready=false;}}
 
 bool shopRfAvailable(){return ready&&!updating;}
 bool shopRfBusy(){return busy;}

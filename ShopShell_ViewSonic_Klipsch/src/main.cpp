@@ -13,6 +13,8 @@
 #include "ControllerConfig.h"
 #include "ShopRf.h"
 #include "ShopRfMqtt.h"
+#include "ShopAvPower.h"
+#include <esp_system.h>
 #include <WayneEsp32Telemetry.h>
 
 static constexpr char HOSTNAME[] = "esp32-shopshell";
@@ -59,7 +61,9 @@ uint32_t telemetryLoopLastMs = 0, telemetryLoopMaxMs = 0;
 const WayneEsp32Telemetry::Sensor SHOP_TELEMETRY[] = {
     {"viewsonic_last_result", "ViewSonic Last Command Result", nullptr, nullptr, nullptr},
     {"klipsch_queue_depth", "Klipsch Command Queue", nullptr, nullptr, "measurement"},
-    {"audio_stage", "Audio Bootstrap Stage", nullptr, nullptr, nullptr}
+    {"audio_stage", "Audio Bootstrap Stage", nullptr, nullptr, nullptr},
+    {"av_power", "Switched AV Power", nullptr, nullptr, nullptr},
+    {"audio_trigger", "Audio Baseline Trigger", nullptr, nullptr, nullptr}
 };
 
 void writeShopTelemetry(JsonObject state);
@@ -149,6 +153,7 @@ void sendJsonOk(const char *action)
     StaticJsonDocument<256> doc;
     doc["ok"] = true;
     doc["action"] = action;
+    doc["acknowledged"] = String(viewSonic.lastResult())=="acknowledged";
     sendJson(200, doc);
 }
 
@@ -178,6 +183,7 @@ void sendViewSonicResult(bool ok, const char *action)
     StaticJsonDocument<768> doc;
     doc["ok"] = ok;
     doc["action"] = action;
+    doc["acknowledged"] = String(viewSonic.lastResult())=="acknowledged";
     if (!ok) doc["error"] = "ViewSonic transaction failed";
     addViewSonicDiagnostics(doc.as<JsonObject>());
     sendJson(ok ? 200 : 502, doc);
@@ -270,6 +276,7 @@ void handleKlipschStatus()
 }
 
 bool audioBootstrapInProgress();
+bool audioPowerKnownOff();
 void handleKlipschRequest()
 {
     if (httpServer.method() != HTTP_GET && httpServer.method() != HTTP_POST) {
@@ -283,7 +290,8 @@ void handleKlipschRequest()
         jsonError(501, "R-15PM next-track code not verified; use /klipsch/nec?cmd=0xNN for manual tests");
         return;
     }
-    if (audioBootstrapInProgress()) { jsonError(409, "Audio baseline in progress; wait for completion"); return; }
+    if (audioPowerKnownOff()) { jsonError(409, "Switched AV power is off"); return; }
+ if (audioBootstrapInProgress()) { jsonError(409, "Audio baseline in progress; wait for completion"); return; }
     uint8_t logicalCmd = 0;
     const KlipschCommand *matched = nullptr;
     bool manual = false;
@@ -340,6 +348,7 @@ bool deadlineReached(uint32_t deadline);
 
 enum class AudioBootstrapStage
 {
+    Idle,
     WaitingForStartDelay,
     WaitingForKlipschIdle,
     QueueingKlipschNormalization,
@@ -352,15 +361,21 @@ enum class AudioBootstrapStage
     Failed
 };
 
-AudioBootstrapStage audioBootstrapStage = AudioBootstrapStage::WaitingForStartDelay;
+AudioBootstrapStage audioBootstrapStage = AudioBootstrapStage::Idle;
 uint32_t audioBootstrapDeadlineMs = 0;
 uint16_t audioBootstrapKlipschStepsQueued = 0;
 String audioBootstrapError = "none";
+const char* audioTrigger = "none";
+uint32_t audioCycle=0,calibratedCycle=0,audioStartedMs=0,audioFinishedMs=0;
+bool calibrated=false;
+AvPowerPolicy::State lastProcessedAvPower=AvPowerPolicy::State::Unknown;
+bool audioPowerKnownOff(){return shopAvPowerPolicy().lastConfirmed()==AvPowerPolicy::State::Off;}
 
 const char *audioBootstrapStageName()
 {
     switch (audioBootstrapStage)
     {
+        case AudioBootstrapStage::Idle: return "idle";
         case AudioBootstrapStage::WaitingForStartDelay: return "waiting_for_start_delay";
         case AudioBootstrapStage::WaitingForKlipschIdle: return "waiting_for_klipsch_idle";
         case AudioBootstrapStage::QueueingKlipschNormalization: return "queueing_klipsch_normalization";
@@ -377,12 +392,17 @@ const char *audioBootstrapStageName()
 
 bool audioBootstrapInProgress()
 {
-    return audioBootstrapStage != AudioBootstrapStage::Complete &&
+    return audioBootstrapStage != AudioBootstrapStage::Idle &&
+           audioBootstrapStage != AudioBootstrapStage::Complete &&
            audioBootstrapStage != AudioBootstrapStage::Failed;
 }
 
-void beginAudioBootstrap(bool immediate = false)
+void beginAudioBootstrap(const char* trigger, bool immediate = false)
 {
+    audioTrigger=trigger;
+    audioCycle=shopAvPowerPolicy().cycleNumber();
+    calibrated=false;
+    audioStartedMs=millis();audioFinishedMs=0;
     audioBootstrapStage = AudioBootstrapStage::WaitingForStartDelay;
     audioBootstrapDeadlineMs = millis() + (immediate ? 0 : AUDIO_BOOT_NOT_BEFORE_MS);
     audioBootstrapKlipschStepsQueued = 0;
@@ -391,6 +411,9 @@ void beginAudioBootstrap(bool immediate = false)
 
 void failAudioBootstrap(const char *reason)
 {
+    klipschCancelPending();
+    calibrated=false;
+    audioFinishedMs=millis();
     audioBootstrapError = reason;
     audioBootstrapStage = AudioBootstrapStage::Failed;
     Serial.printf("Audio bootstrap FAILED SAFE: %s\n", reason);
@@ -435,17 +458,50 @@ bool queueKlipschBootOptical()
            queueKlipschWired(optical->command, 1, 0, KLIPSCH_BOOT_INTERVAL_MS);
 }
 
+void processAudioPower()
+{
+    auto& p=shopAvPowerPolicy();
+    if(p.state()==AvPowerPolicy::State::Off){
+        if(lastProcessedAvPower!=AvPowerPolicy::State::Off){
+            klipschCancelPending();
+            calibrated=false;
+            audioBootstrapStage=AudioBootstrapStage::Idle;
+            audioBootstrapError="av_power_off";
+            audioFinishedMs=millis();
+        }
+    } else if(p.state()==AvPowerPolicy::State::On && p.hasRequest()){
+        if(audioBootstrapInProgress() && audioCycle!=p.cycleNumber()){
+            klipschCancelPending();
+            audioBootstrapStage=AudioBootstrapStage::Idle;
+        }
+        if(!audioBootstrapInProgress() && p.takeRequest())
+            beginAudioBootstrap(p.requestReason());
+    }
+    lastProcessedAvPower=p.state();
+}
 void processAudioBootstrap()
 {
+    // A missing relay reply must not indefinitely block OTA or manual control
+    // before the first gain press. Once a ramp starts, finish attenuation if
+    // only the network is lost; confirmed OFF always cancels queued presses.
+    if ((audioBootstrapStage==AudioBootstrapStage::WaitingForStartDelay ||
+         audioBootstrapStage==AudioBootstrapStage::WaitingForKlipschIdle) &&
+        uint32_t(millis()-audioStartedMs)>30000){
+        failAudioBootstrap("av_power_confirmation_timeout");
+        return;
+    }
     switch (audioBootstrapStage)
     {
         case AudioBootstrapStage::WaitingForStartDelay:
+            // Do not start a gain ramp while the relay state is unknown.
+            if (shopAvPowerPolicy().state()!=AvPowerPolicy::State::On) return;
             if (!deadlineReached(audioBootstrapDeadlineMs))
                 return;
             audioBootstrapStage = AudioBootstrapStage::WaitingForKlipschIdle;
             break;
 
         case AudioBootstrapStage::WaitingForKlipschIdle:
+            if (shopAvPowerPolicy().state()!=AvPowerPolicy::State::On) return;
             if (!klipschTxReady()) { failAudioBootstrap("klipsch_output_unavailable"); return; }
             if (!klipschIsIdle()) return;
             klipschResetBootStats();
@@ -506,11 +562,13 @@ void processAudioBootstrap()
         case AudioBootstrapStage::WaitingForKlipschOptical:
             if (!klipschIsIdle()) return;
             if (klipschBootOpticalSent()!=1) { failAudioBootstrap("optical_count_mismatch"); return; }
+            calibrated=true;calibratedCycle=audioCycle;audioFinishedMs=millis();
             audioBootstrapStage = AudioBootstrapStage::Complete;
             audioBootstrapError = "none";
             Serial.println("Audio bootstrap complete: Klipsch 35 up / 25 down + Optical; ViewSonic audio state untouched");
             return;
 
+        case AudioBootstrapStage::Idle:
         case AudioBootstrapStage::Complete:
         case AudioBootstrapStage::Failed:
             return;
@@ -529,6 +587,10 @@ void writeShopTelemetry(JsonObject state)
         ? "not_tested" : (viewSonic.lastOk() ? "ok" : "failed");
     state["klipsch_queue_depth"] = klipschQueueDepth();
     state["audio_stage"] = audioBootstrapStageName();
+    state["av_power"] = shopAvPowerPolicy().stateName();
+    state["audio_trigger"] = audioTrigger;
+    state["av_power_cycle"] = shopAvPowerPolicy().cycleNumber();
+    state["audio_baseline_dispatched"] = calibrated;
 }
 
 // A bounded SIS transaction owns UART2; raw TCP clients must disconnect first.
@@ -615,6 +677,8 @@ void configureHttpRoutes()
         doc["mqtt_device_id"] = telemetry.deviceId();
         doc["mqtt_state_topic"] = telemetry.stateTopic();
         doc["audio_bootstrap"] = audioBootstrapStageName();
+        doc["av_power"] = shopAvPowerPolicy().stateName();
+        doc["audio_trigger"] = audioTrigger;
         doc["mqtt_loop_last_ms"] = telemetryLoopLastMs;
         doc["mqtt_loop_max_ms"] = telemetryLoopMaxMs;
         sendJson(200, doc);
@@ -627,6 +691,20 @@ void configureHttpRoutes()
         doc["address"] = VIEWSONIC_IP.toString() + ":" + String(VIEWSONIC_TCP_PORT);
         addViewSonicDiagnostics(doc.as<JsonObject>());
         sendJson(200, doc);
+    });
+
+    httpServer.on("/viewsonic/power/status", HTTP_GET, []()
+    {
+        bool on=false;
+        String raw;
+        bool ok=viewSonic.getPower(on,raw);
+        StaticJsonDocument<1024> doc;
+        doc["ok"]=ok;
+        doc["system_power"]=ok?(on?"on":"off"):"unknown";
+        doc["raw_value"]=raw;
+        doc["backlight_state"]="unknown";
+        addViewSonicDiagnostics(doc.as<JsonObject>());
+        sendJson(ok?200:502,doc);
     });
 
     httpServer.on("/viewsonic/input/status", HTTP_GET, []()
@@ -682,16 +760,42 @@ void configureHttpRoutes()
             jsonError(409, "Audio bootstrap already in progress");
             return;
         }
-        beginAudioBootstrap(true);
+        if(shopAvPowerPolicy().state()!=AvPowerPolicy::State::On){
+            jsonError(409,"Confirm switched AV power before baseline");
+            return;
+        }
+        beginAudioBootstrap("manual",true);
         sendJsonOk("system/audio/bootstrap");
+    });
+
+    // A request from ShopDell is idempotent and cannot invent a power cycle.
+    httpServer.on("/system/audio/ensure", HTTP_POST, []()
+    {
+        processAudioPower();
+        StaticJsonDocument<256> doc;
+        doc["ok"]=true;
+        doc["av_power"]=shopAvPowerPolicy().stateName();
+        doc["audio_stage"]=audioBootstrapStageName();
+        doc["result"]=audioBootstrapInProgress()?"in_progress":
+            (shopAvPowerPolicy().state()==AvPowerPolicy::State::On&&calibrated&&calibratedCycle==shopAvPowerPolicy().cycleNumber())?
+            "already_complete":"no_confirmed_cycle";
+        sendJson(200,doc);
     });
 
     httpServer.on("/system/startup/status", HTTP_GET, []()
     {
-        StaticJsonDocument<768> doc;
+        StaticJsonDocument<1536> doc;
         doc["ok"] = true;
         doc["audio_stage"] = audioBootstrapStageName();
         doc["audio_error"] = audioBootstrapError;
+        doc["av_power"] = shopAvPowerPolicy().stateName();
+        doc["av_power_age_ms"] = shopAvPowerAgeMs();
+        doc["av_power_cycle"] = shopAvPowerPolicy().cycleNumber();
+        doc["audio_cycle"] = audioCycle;
+        doc["audio_trigger"] = audioTrigger;
+        doc["audio_baseline_dispatched"] = calibrated;
+        doc["audio_started_ms"] = audioStartedMs;
+        doc["audio_finished_ms"] = audioFinishedMs;
         doc["volume_up_sent"] = klipschBootUpSent();
         doc["volume_down_sent"] = klipschBootDownSent();
         doc["optical_sent"] = klipschBootOpticalSent();
@@ -863,8 +967,9 @@ void setup()
     Serial.println();
     Serial.printf("ShopShell ViewSonic + Klipsch (%s)\n", FIRMWARE_ID);
 
-    // Klipsch boot audio initializes locally, even without Wi-Fi.
-    beginAudioBootstrap();
+    // Only a real cold power-on reset is eligible for a first-ON ramp.
+    // Software resets (including OTA) do not invent a switched AV cycle.
+    shopAvPowerBegin(esp_reset_reason()==ESP_RST_POWERON);
 
     shopRfBegin();
     configureHttpRoutes();
@@ -881,10 +986,12 @@ void loop()
 {
     shopRfLoop();
     processNetworkState();
-    processAudioBootstrap();
     const uint32_t telemetryStart = millis();
     telemetry.loop(networkServicesStarted && WiFi.status() == WL_CONNECTED);
     shopRfMqttLoop(telemetry);
+    shopAvPowerLoop(telemetry);
+    processAudioPower();
+    processAudioBootstrap();
     telemetryLoopLastMs = millis() - telemetryStart;
     if (telemetryLoopLastMs > telemetryLoopMaxMs) telemetryLoopMaxMs = telemetryLoopLastMs;
     if (telemetryLoopLastMs > 100)
@@ -892,7 +999,7 @@ void loop()
 
     if (networkServicesStarted)
     {
-        ArduinoOTA.handle();
+        if(!audioBootstrapInProgress()) ArduinoOTA.handle();
         httpServer.handleClient();
     }
 

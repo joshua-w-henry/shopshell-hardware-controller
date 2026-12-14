@@ -220,6 +220,13 @@ uint8_t klipschLastSentCommand() { return lastTxCmd; }
 uint32_t klipschLastSentMillis() { return lastTxMs; }
 bool klipschTxReady() { return txReady; }
 
+void klipschCancelPending(){
+    // Let an in-flight frame finish at its normal LOW idle level.
+    // Never start another full frame or repeat after this cancellation.
+    qHead=qTail=qSize=0;
+    repeatsRemaining=0;
+    nextEligibleMs=millis()+INTER_PRESS_MS;
+}
 bool klipschIsIdle(){return txReady && !qSize && !repeatsRemaining && hardwareIdle();}
 void klipschResetBootStats(){bootUp=bootDown=bootOptical=0;bootLastUs=bootMinGapUs=0;}
 uint16_t klipschBootUpSent(){return bootUp;}
