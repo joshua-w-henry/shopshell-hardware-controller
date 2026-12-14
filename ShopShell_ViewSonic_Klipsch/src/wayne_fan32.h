@@ -37,8 +37,8 @@ template<uint8_t Prefix> constexpr Action MLSK17L<Prefix>::actions[];
 template<uint8_t Prefix> constexpr Profile mlsk17l(uint16_t remote,Timing timing){
  return {remote,timing,MLSK17L<Prefix>::actions,sizeof(MLSK17L<Prefix>::actions)/sizeof(Action)};
 }
-constexpr auto& diningActions=MLSK17L<0x50>::actions;
-constexpr auto& playroomActions=MLSK17L<0x60>::actions;
+static constexpr auto& diningActions=MLSK17L<0x50>::actions;
+static constexpr auto& playroomActions=MLSK17L<0x60>::actions;
 
 constexpr Action shopActions[]={
  {"speed_1",{8,0},{0,0},1},

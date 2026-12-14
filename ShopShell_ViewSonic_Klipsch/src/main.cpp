@@ -12,6 +12,7 @@
 #include "ViewSonicLan.h"
 #include "ControllerConfig.h"
 #include "ShopRf.h"
+#include "ShopRfMqtt.h"
 #include <WayneEsp32Telemetry.h>
 
 static constexpr char HOSTNAME[] = "esp32-shopshell";
@@ -856,6 +857,7 @@ void loop()
     processAudioBootstrap();
     const uint32_t telemetryStart = millis();
     telemetry.loop(networkServicesStarted && WiFi.status() == WL_CONNECTED);
+    shopRfMqttLoop(telemetry);
     telemetryLoopLastMs = millis() - telemetryStart;
     if (telemetryLoopLastMs > telemetryLoopMaxMs) telemetryLoopMaxMs = telemetryLoopLastMs;
     if (telemetryLoopLastMs > 100)

@@ -33,6 +33,8 @@ public:
                const Sensor* extraSensors = nullptr, size_t extraCount = 0);
     void loop(bool otaReady);
     bool connected();
+    PubSubClient& mqttClient() { return _mqtt; }
+    uint32_t connectionGeneration() const { return _connectionGeneration; }
     const String& deviceId() const { return _deviceId; }
     const String& stateTopic() const { return _stateTopic; }
     const String& availabilityTopic() const { return _availabilityTopic; }
@@ -64,4 +66,5 @@ private:
     bool _firstAttempt = true;
     bool _discoveryComplete = false;
     bool _initialized = false;
+    uint32_t _connectionGeneration = 0;
 };

@@ -140,6 +140,7 @@ bool WayneEsp32Telemetry::connectBroker() {
 
     if (!_mqtt.publish(_availabilityTopic.c_str(), "online", true))
         Serial.println("WayneTelemetry: failed to publish online status");
+    ++_connectionGeneration;
     Serial.println("WayneTelemetry: MQTT connected, availability online");
     return true;
 }
