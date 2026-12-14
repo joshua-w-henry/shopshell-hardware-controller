@@ -5,7 +5,7 @@ static const char SHOP_RF_PAGE[] PROGMEM=R"WAYNEHTML(
 <style>
 :root{color-scheme:dark}*{box-sizing:border-box}body{margin:0;background:#10161b;color:#edf3f5;font:16px system-ui,sans-serif}main{max-width:1100px;margin:auto;padding:20px}h1{font-size:1.7rem;margin:6px 0}h2{font-size:1.2rem}p{line-height:1.45}small{color:#9eafb9}a{color:#91cdd1}section{border:1px solid #394852;border-radius:12px;background:#1c262e;padding:16px;margin:14px 0}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:10px;margin-top:12px}.fans{display:grid;grid-template-columns:repeat(auto-fit,minmax(290px,1fr));gap:14px}.fans section{margin:0}button,select{font:inherit;border:1px solid #526570;border-radius:8px;background:#273742;color:#edf3f5;padding:13px;min-height:48px}button{cursor:pointer;touch-action:manipulation}button:active{background:#3e5663}button:disabled{opacity:.45;cursor:not-allowed}label{display:inline-flex;flex-direction:column;gap:5px;margin:4px 8px 4px 0}pre{white-space:pre-wrap;overflow-wrap:anywhere;font:13px ui-monospace,monospace}.pass{border-color:#559b73}.fail{border-color:#cf8d7e}#result{font-weight:600}.controls{display:flex;gap:8px;flex-wrap:wrap}.controls button{flex:1}
 </style></head><body><main>
-<h1>ShopShell engineering console</h1><small>v3.6 / local commissioning · 433.920 MHz OOK</small>
+<h1>ShopShell engineering console</h1><small>v3.7 / local commissioning · 433.920 MHz OOK</small>
 <section><h2>Radio and test parameters</h2><div id="radio">Reading radio status...</div>
 <label>TX power<select id="power"><option value="-20">-20 dBm</option><option value="-15">-15 dBm</option><option value="-10">-10 dBm</option><option value="0" selected>0 dBm</option></select></label>
 <label>Repetitions<select id="repeats"><option>1</option><option>2</option><option>3</option><option>4</option><option>5</option><option>6</option><option>7</option><option selected>8</option><option>9</option><option>10</option></select></label>
@@ -16,7 +16,7 @@ static const char SHOP_RF_PAGE[] PROGMEM=R"WAYNEHTML(
 <div class="fans"><section><h2>Shop fan — no light</h2><small>UU2022 / FFA562 · 14 captured commands</small><div class="grid" id="shop"></div></section>
 <section><h2>Shop fan — with light</h2><small>Fan32 / 31B9 · 15 captured commands</small><div class="grid" id="shop_light"></div></section></div>
 <section><h2>Klipsch R-15PM - wired speaker control</h2><small>All 15 known commands. Relative controls and toggles have no speaker-state feedback. Next-track code remains unknown.</small>
-<div id="klipschradio">Reading speaker status...</div>
+<div id="klipschradio">Reading speaker status...</div><p><button id="kbaseline">Run volume baseline (35 up / 25 down)</button></p><pre id="kboot">Reading baseline status...</pre>
 <label>Press count (repeatable commands)<select id="kcount"><option>1</option><option>2</option><option>3</option><option>4</option><option>5</option><option>6</option><option>7</option><option>8</option><option>9</option><option>10</option></select></label>
 <label>NEC repeats<select id="krepeats"><option>0</option><option>1</option><option>2</option><option>3</option><option>4</option><option>5</option></select></label>
 <div class="grid" id="klipsch"></div>
@@ -74,6 +74,9 @@ async function kSend(path,count=1,repeats=0){
  finally{kBusy=false;await kStatus()}
 }
 $('kstatus').onclick=()=>kStatus();
+async function bootStatus(){try{const d=await json('/system/startup/status');const done=d.audio_stage==='complete'||d.audio_stage==='failed';$('kbaseline').disabled=!done; $('kboot').textContent=d.audio_stage+' | Up '+d.volume_up_sent+'/35 | Down '+d.volume_down_sent+'/25 | Optical '+d.optical_sent+'/1 | Min gap '+(d.min_press_gap_us/1000).toFixed(1)+' ms';}catch(e){$('kbaseline').disabled=true;$('kboot').textContent=e.message}}
+$('kbaseline').onclick=async()=>{if(!confirm('This briefly drives the speakers to maximum volume. Pause playback first. Continue?'))return;$('kbaseline').disabled=true;try{await json('/system/audio/bootstrap',{method:'POST'})}catch(e){$('kboot').textContent=e.message}finally{await bootStatus()}};
+bootStatus();setInterval(bootStatus,1000);
 $('ksend').onclick=()=>{const v=$('kmanual').value.trim();if(!/^0x[0-9a-f]{1,2}$/i.test(v)){$('kresult').textContent='Enter a byte such as 0x1C';return}kSend('/klipsch/nec?cmd='+encodeURIComponent(v))};
 (async()=>{try{const d=await json('/klipsch/commands');for(const c of d.commands){const b=document.createElement('button');b.textContent=c.label;b.dataset.klipsch='1';b.disabled=true;b.title=c.command+' / '+c.source;b.onclick=()=>kSend(c.path,c.repeatable?Number($('kcount').value):1,c.repeatable?Number($('krepeats').value):0);$('klipsch').appendChild(b)}await kStatus()}catch(e){$('klipschradio').textContent=e.message}})();
 setInterval(()=>{if(!kBusy)kStatus()},5000);

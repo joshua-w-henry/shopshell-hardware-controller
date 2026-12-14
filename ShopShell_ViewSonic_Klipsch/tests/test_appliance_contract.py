@@ -31,9 +31,12 @@ for route in (
 ):
     assert f'"{route}"' in MAIN, f"Missing route {route}"
 
-assert "KLIPSCH_BOOT_MAX_STEPS = 70" in MAIN
+assert "KLIPSCH_BOOT_MAX_STEPS = 35" in MAIN
 assert "KLIPSCH_BOOT_QUEUE_WATERMARK = 20" in MAIN
-assert "queueNextKlipschBootVolumeChunk()" in MAIN
+assert "queueNextKlipschBootVolumeChunk(false)" in MAIN
+assert "queueNextKlipschBootVolumeChunk(true)" in MAIN
+assert "KLIPSCH_BOOT_DOWN_STEPS = 25" in MAIN
+assert "KLIPSCH_BOOT_INTERVAL_MS = 250" in MAIN
 assert 'findKlipschCommand("input/optical")' in MAIN
 assert "SelectingKlipschOptical" in MAIN
 assert "WaitingForKlipschOptical" in MAIN
@@ -42,7 +45,7 @@ assert "viewSonic.setStandby()" in MAIN
 assert "if (allowNoAck && reply.isEmpty())" in VIEWSONIC
 assert '"sent_no_ack"' in VIEWSONIC
 assert "FIRMWARE_ID" in MAIN
-assert "ShopShell_ViewSonic_Klipsch_v3.6-rf-mqtt" in (ROOT / "src" / "ControllerConfig.h").read_text(encoding="utf-8")
+assert "ShopShell_ViewSonic_Klipsch_v3.7-audio-baseline" in (ROOT / "src" / "ControllerConfig.h").read_text(encoding="utf-8")
 
 # Cold-boot invariant: automatic audio bootstrap must not touch the
 # ViewSonic mute state. Manual mute routes remain available for diagnostics.
@@ -54,17 +57,17 @@ assert "MutingViewSonic" not in bootstrap
 assert "UnmutingViewSonic" not in bootstrap
 assert "WaitingForStartDelay" in bootstrap
 
-queue_pos = bootstrap.index("queueNextKlipschBootVolumeChunk()")
+queue_pos = bootstrap.index("queueNextKlipschBootVolumeChunk(false)")
 optical_pos = bootstrap.index("queueKlipschBootOptical()")
-assert queue_pos < optical_pos
+assert queue_pos < bootstrap.index("queueNextKlipschBootVolumeChunk(true)") < optical_pos
 
-# Queue-capacity invariant: the 70-step ramp is fed in bounded chunks and
+# Queue-capacity invariant: the two-phase ramp is fed in bounded chunks and
 # Optical is not selected until the volume queue has drained.
 assert "remaining > 10 ? 10" in MAIN
 assert "klipschQueueDepth() >= KLIPSCH_BOOT_QUEUE_WATERMARK" in MAIN
 assert 'audioBootstrapStage = AudioBootstrapStage::SelectingKlipschOptical' in MAIN
 
 print("PASS: ViewSonic + appliance boot/shutdown contract")
-print("  ViewSonic mute state untouched -> incremental 70-step Klipsch max -> Optical")
+print("  ViewSonic mute state untouched -> 35 up + 25 down at >=250ms -> Optical")
 print("  ViewSonic standby exposed for coordinated shutdown")
 print("  ViewSonic DP/HDMI1 set + input readback exposed")

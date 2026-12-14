@@ -37,12 +37,14 @@ static constexpr uint16_t IR_RX_PIN = 26; // optional optical receiver diagnosti
 
 // Appliance boot audio policy:
 // 1) leave ViewSonic / Windows mute state completely untouched,
-// 2) saturate the Klipsch internal gain at maximum,
+// 2) saturate Klipsch gain with 35 up presses, then 25 down,
 // 3) select Optical after the gain ramp has drained.
 //
 // ViewSonic mute/unmute is intentionally excluded from automatic boot because
 // it can interact with the Windows audio endpoint/mixer state.
-static constexpr uint16_t KLIPSCH_BOOT_MAX_STEPS = 70;
+static constexpr uint16_t KLIPSCH_BOOT_MAX_STEPS = 35;
+static constexpr uint16_t KLIPSCH_BOOT_DOWN_STEPS = 25;
+static constexpr uint16_t KLIPSCH_BOOT_INTERVAL_MS = 250;
 static constexpr uint8_t KLIPSCH_BOOT_QUEUE_WATERMARK = 20;
 static constexpr uint32_t AUDIO_BOOT_NOT_BEFORE_MS = 7000;
 
@@ -267,6 +269,7 @@ void handleKlipschStatus()
     sendJson(200, doc);
 }
 
+bool audioBootstrapInProgress();
 void handleKlipschRequest()
 {
     if (httpServer.method() != HTTP_GET && httpServer.method() != HTTP_POST) {
@@ -280,6 +283,7 @@ void handleKlipschRequest()
         jsonError(501, "R-15PM next-track code not verified; use /klipsch/nec?cmd=0xNN for manual tests");
         return;
     }
+    if (audioBootstrapInProgress()) { jsonError(409, "Audio baseline in progress; wait for completion"); return; }
     uint8_t logicalCmd = 0;
     const KlipschCommand *matched = nullptr;
     bool manual = false;
@@ -340,6 +344,8 @@ enum class AudioBootstrapStage
     WaitingForKlipschIdle,
     QueueingKlipschNormalization,
     WaitingForKlipschNormalization,
+    QueueingKlipschAttenuation,
+    WaitingForKlipschAttenuation,
     SelectingKlipschOptical,
     WaitingForKlipschOptical,
     Complete,
@@ -359,6 +365,8 @@ const char *audioBootstrapStageName()
         case AudioBootstrapStage::WaitingForKlipschIdle: return "waiting_for_klipsch_idle";
         case AudioBootstrapStage::QueueingKlipschNormalization: return "queueing_klipsch_normalization";
         case AudioBootstrapStage::WaitingForKlipschNormalization: return "waiting_for_klipsch_normalization";
+        case AudioBootstrapStage::QueueingKlipschAttenuation: return "queueing_klipsch_attenuation";
+        case AudioBootstrapStage::WaitingForKlipschAttenuation: return "waiting_for_klipsch_attenuation";
         case AudioBootstrapStage::SelectingKlipschOptical: return "selecting_klipsch_optical";
         case AudioBootstrapStage::WaitingForKlipschOptical: return "waiting_for_klipsch_optical";
         case AudioBootstrapStage::Complete: return "complete";
@@ -388,33 +396,34 @@ void failAudioBootstrap(const char *reason)
     Serial.printf("Audio bootstrap FAILED SAFE: %s\n", reason);
 }
 
-bool queueNextKlipschBootVolumeChunk()
+bool queueNextKlipschBootVolumeChunk(bool down)
 {
-    const KlipschCommand *volumeUp = findKlipschCommand("volume/up");
+    const KlipschCommand *volumeUp = findKlipschCommand(down ? "volume/down" : "volume/up");
+    const uint16_t target = down ? KLIPSCH_BOOT_DOWN_STEPS : KLIPSCH_BOOT_MAX_STEPS;
     if (!volumeUp || !klipschTxReady())
         return false;
 
-    if (audioBootstrapKlipschStepsQueued >= KLIPSCH_BOOT_MAX_STEPS)
+    if (audioBootstrapKlipschStepsQueued >= target)
         return true;
 
     // Feed the existing NEC queue incrementally instead of assuming a specific
     // queue capacity. This keeps the bootstrap nonblocking and leaves headroom
-    // for the transmitter state machine while the 70-step ramp is in progress.
+    // for the transmitter state machine while the paced ramp is in progress.
     if (klipschQueueDepth() >= KLIPSCH_BOOT_QUEUE_WATERMARK)
         return true;
 
     const uint16_t remaining =
-        KLIPSCH_BOOT_MAX_STEPS - audioBootstrapKlipschStepsQueued;
+        target - audioBootstrapKlipschStepsQueued;
     const uint8_t chunk =
         remaining > 10 ? 10 : static_cast<uint8_t>(remaining);
 
-    if (!queueKlipschWired(volumeUp->command, chunk, 0))
+    if (!queueKlipschWired(volumeUp->command, chunk, 0, KLIPSCH_BOOT_INTERVAL_MS))
         return true; // Queue may be temporarily busy; retry on the next loop.
 
     audioBootstrapKlipschStepsQueued += chunk;
-    Serial.printf("Audio bootstrap: queued %u/%u Volume Up presses\n",
+    Serial.printf("Audio bootstrap: queued %u/%u volume presses\n",
                   audioBootstrapKlipschStepsQueued,
-                  KLIPSCH_BOOT_MAX_STEPS);
+                  target);
     return true;
 }
 
@@ -423,7 +432,7 @@ bool queueKlipschBootOptical()
     const KlipschCommand *optical = findKlipschCommand("input/optical");
     return optical &&
            klipschTxReady() &&
-           queueKlipschWired(optical->command, 1, 0);
+           queueKlipschWired(optical->command, 1, 0, KLIPSCH_BOOT_INTERVAL_MS);
 }
 
 void processAudioBootstrap()
@@ -437,8 +446,9 @@ void processAudioBootstrap()
             break;
 
         case AudioBootstrapStage::WaitingForKlipschIdle:
-            if (klipschQueueDepth() != 0)
-                return;
+            if (!klipschTxReady()) { failAudioBootstrap("klipsch_output_unavailable"); return; }
+            if (!klipschIsIdle()) return;
+            klipschResetBootStats();
             audioBootstrapStage = AudioBootstrapStage::QueueingKlipschNormalization;
             break;
 
@@ -450,7 +460,7 @@ void processAudioBootstrap()
                 return;
             }
 
-            if (!queueNextKlipschBootVolumeChunk())
+            if (!queueNextKlipschBootVolumeChunk(false))
             {
                 failAudioBootstrap("klipsch_volume_queue_unavailable");
                 return;
@@ -461,9 +471,21 @@ void processAudioBootstrap()
             return;
 
         case AudioBootstrapStage::WaitingForKlipschNormalization:
-            if (klipschQueueDepth() != 0)
-                return;
-            Serial.println("Audio bootstrap: Klipsch max-volume ramp complete");
+            if (!klipschIsIdle()) return;
+            if (klipschBootUpSent()!=KLIPSCH_BOOT_MAX_STEPS) { failAudioBootstrap("volume_up_count_mismatch"); return; }
+            audioBootstrapKlipschStepsQueued=0;
+            audioBootstrapStage = AudioBootstrapStage::QueueingKlipschAttenuation;
+            break;
+
+        case AudioBootstrapStage::QueueingKlipschAttenuation:
+            if (!queueNextKlipschBootVolumeChunk(true)) { failAudioBootstrap("klipsch_volume_down_unavailable"); return; }
+            if (audioBootstrapKlipschStepsQueued >= KLIPSCH_BOOT_DOWN_STEPS)
+                audioBootstrapStage = AudioBootstrapStage::WaitingForKlipschAttenuation;
+            return;
+
+        case AudioBootstrapStage::WaitingForKlipschAttenuation:
+            if (!klipschIsIdle()) return;
+            if (klipschBootDownSent()!=KLIPSCH_BOOT_DOWN_STEPS || klipschBootMinGapUs()<250000) { failAudioBootstrap("volume_baseline_count_or_timing_mismatch"); return; }
             audioBootstrapStage = AudioBootstrapStage::SelectingKlipschOptical;
             break;
 
@@ -482,11 +504,11 @@ void processAudioBootstrap()
             return;
 
         case AudioBootstrapStage::WaitingForKlipschOptical:
-            if (klipschQueueDepth() != 0)
-                return;
+            if (!klipschIsIdle()) return;
+            if (klipschBootOpticalSent()!=1) { failAudioBootstrap("optical_count_mismatch"); return; }
             audioBootstrapStage = AudioBootstrapStage::Complete;
             audioBootstrapError = "none";
-            Serial.println("Audio bootstrap complete: Klipsch max + Optical; ViewSonic audio state untouched");
+            Serial.println("Audio bootstrap complete: Klipsch 35 up / 25 down + Optical; ViewSonic audio state untouched");
             return;
 
         case AudioBootstrapStage::Complete:
@@ -670,6 +692,11 @@ void configureHttpRoutes()
         doc["ok"] = true;
         doc["audio_stage"] = audioBootstrapStageName();
         doc["audio_error"] = audioBootstrapError;
+        doc["volume_up_sent"] = klipschBootUpSent();
+        doc["volume_down_sent"] = klipschBootDownSent();
+        doc["optical_sent"] = klipschBootOpticalSent();
+        doc["min_press_gap_us"] = klipschBootMinGapUs();
+        doc["target_press_gap_ms"] = KLIPSCH_BOOT_INTERVAL_MS;
         doc["klipsch_queue_depth"] = klipschQueueDepth();
         doc["viewsonic_last_ok"] = viewSonic.lastOk();
         doc["viewsonic_last_command"] = viewSonic.lastCommand();
