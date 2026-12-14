@@ -11,6 +11,7 @@
 #include "KlipschWired.h"
 #include "ViewSonicLan.h"
 #include "ControllerConfig.h"
+#include "ShopRf.h"
 #include <WayneEsp32Telemetry.h>
 
 static constexpr char HOSTNAME[] = "esp32-shopshell";
@@ -566,6 +567,7 @@ void handleExtron(int requested)
 
 void configureHttpRoutes()
 {
+    shopRfRoutes(httpServer);
     httpServer.on("/extron/input/1", HTTP_POST, []() { handleExtron(1); });
     httpServer.on("/extron/input/2", HTTP_POST, []() { handleExtron(2); });
     httpServer.on("/extron/status", HTTP_GET, []() { handleExtron(-1); });
@@ -758,6 +760,8 @@ void processNetworkState()
     if (!networkServicesStarted)
     {
         ArduinoOTA.setHostname(HOSTNAME);
+        ArduinoOTA.onStart(shopRfOtaStart);
+        ArduinoOTA.onError([](ota_error_t){shopRfOtaError();});
         ArduinoOTA.begin();
 
         tcpServer.begin();
@@ -834,6 +838,7 @@ void setup()
     // Klipsch boot audio initializes locally, even without Wi-Fi.
     beginAudioBootstrap();
 
+    shopRfBegin();
     configureHttpRoutes();
     beginWiFi();
     // Shared telemetry self-identifies using the ESP32 Wi-Fi MAC address.
@@ -846,6 +851,7 @@ void setup()
 
 void loop()
 {
+    shopRfLoop();
     processNetworkState();
     processAudioBootstrap();
     const uint32_t telemetryStart = millis();
